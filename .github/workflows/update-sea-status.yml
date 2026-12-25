@@ -1,0 +1,37 @@
+name: Update Daily Sea Status
+
+on:
+  schedule:
+    # Runs daily at 10:00 UTC = 2:00 PM UAE time (Asia/Dubai, GMT+4)
+    - cron: '0 10 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-sea-status:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch latest marine forecast for Ajman
+        run: python3 scripts/update_sea_status.py
+
+      - name: Commit updated sea status
+        run: |
+          if git diff --quiet; then
+            echo "No sea status changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/sea-status.json index.html
+          git commit -m "Update daily Ajman sea status ($(TZ=Asia/Dubai date '+%Y-%m-%d %H:%M GMT+4'))"
+          git push
