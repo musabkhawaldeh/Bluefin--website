@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Fetch live Ajman (Mushairef Port) marine & weather forecast from Open-Meteo
-and update data/sea-status.json for the Bluefin Boat website fallback snapshot.
+"""Fetch live 4-day Ajman (Mushairef Port) marine & weather forecast from Open-Meteo
+and update data/sea-status.json + index.html embedded snapshot.
 Uses Python standard library only (no extra dependencies).
 """
 from __future__ import annotations
@@ -15,20 +15,22 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = ROOT / "data" / "sea-status.json"
 INDEX_FILE = ROOT / "index.html"
 
+FORECAST_DAYS = 4
+
 # Coastal point right off Mushairef Port, Ajman + Offshore point (~18 km NW in Arabian Gulf)
 MARINE_URL = (
     "https://marine-api.open-meteo.com/v1/marine"
     "?latitude=25.43,25.52&longitude=55.42,55.32"
     "&current=wave_height,wave_period,sea_surface_temperature,sea_level_height_msl"
     "&hourly=wave_height,wave_period,sea_surface_temperature,sea_level_height_msl"
-    "&timezone=Asia%2FDubai&forecast_days=2"
+    f"&timezone=Asia%2FDubai&forecast_days={FORECAST_DAYS}"
 )
 WEATHER_URL = (
     "https://api.open-meteo.com/v1/forecast"
     "?latitude=25.43&longitude=55.42"
     "&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_2m,weather_code"
     "&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_2m,weather_code"
-    "&timezone=Asia%2FDubai&forecast_days=2"
+    f"&timezone=Asia%2FDubai&forecast_days={FORECAST_DAYS}"
 )
 
 
@@ -100,7 +102,16 @@ def max_val(vals: list[float | None]) -> float | None:
     return round(max(clean), 1) if clean else None
 
 
-def window_summary(coastal: dict, offshore: dict, weather: dict, date_str: str, h_start: int, h_end: int) -> dict:
+def window_summary(
+    coastal: dict,
+    offshore: dict,
+    weather: dict,
+    date_str: str,
+    h_start: int,
+    h_end: int,
+    highs: list[dict],
+    lows: list[dict],
+) -> dict:
     times = coastal["hourly"]["time"]
     idxs = [
         i for i, t in enumerate(times)
@@ -113,7 +124,8 @@ def window_summary(coastal: dict, offshore: dict, weather: dict, date_str: str, 
     w_spd = [weather["hourly"]["wind_speed_10m"][i] for i in idxs]
     w_gst = [weather["hourly"]["wind_gusts_10m"][i] for i in idxs]
     w_dir = [weather["hourly"]["wind_direction_10m"][i] for i in idxs]
-    # Dominant direction via vector mean
+    w_air = [weather["hourly"]["temperature_2m"][i] for i in idxs]
+
     dir_deg = None
     clean_d = [d for d in w_dir if d is not None]
     if clean_d:
@@ -121,17 +133,16 @@ def window_summary(coastal: dict, offshore: dict, weather: dict, date_str: str, 
         cx = sum(math.cos(math.radians(d)) for d in clean_d)
         dir_deg = round((math.degrees(math.atan2(sx, cx)) + 360) % 360)
 
-    highs, lows = find_tide_extremes(times, coastal["hourly"]["sea_level_height_msl"], date_str)
-    wave_cm = round((max_val(c_wh) or 0) * 100) if max_val(c_wh) is not None else None
-    off_cm = round((max_val(o_wh) or 0) * 100) if max_val(o_wh) is not None else None
-    wind_kmh = max_val(w_spd)
+    c_max = max_val(c_wh)
+    o_max = max_val(o_wh)
     return {
-        "wave_height_cm": wave_cm,
+        "wave_height_cm": round(c_max * 100) if c_max is not None else None,
         "wave_period_s": avg(c_wp),
-        "wind_kmh": wind_kmh,
+        "wind_kmh": max_val(w_spd),
         "wind_gusts_kmh": max_val(w_gst),
         "wind_dir": compass_dir(dir_deg),
-        "offshore_wave_cm": off_cm,
+        "air_temp_c": max_val(w_air),
+        "offshore_wave_cm": round(o_max * 100) if o_max is not None else None,
         "water_temp_c": avg(c_sst),
         "tides_high": highs,
         "tides_low": lows,
@@ -146,17 +157,48 @@ def main() -> None:
 
     uae_tz = timezone(timedelta(hours=4))
     now_uae = datetime.now(uae_tz)
-    today_str = coastal["hourly"]["time"][0][:10]
-    tomorrow_str = coastal["hourly"]["time"][24][:10] if len(coastal["hourly"]["time"]) > 24 else today_str
+    times = coastal["hourly"]["time"]
+    levels = coastal["hourly"]["sea_level_height_msl"]
+
+    # Collect unique dates (up to FORECAST_DAYS)
+    seen_dates: list[str] = []
+    for t in times:
+        d = t[:10]
+        if d not in seen_dates:
+            seen_dates.append(d)
+    dates = seen_dates[:FORECAST_DAYS]
 
     cc = coastal["current"]
     oc = offshore["current"]
     wc = weather["current"]
-    highs_today, lows_today = find_tide_extremes(
-        coastal["hourly"]["time"],
-        coastal["hourly"]["sea_level_height_msl"],
-        today_str,
-    )
+
+    days = []
+    for idx, date_str in enumerate(dates):
+        highs, lows = find_tide_extremes(times, levels, date_str)
+        day_curve = [
+            {"time": t[11:16], "level_m": round(v, 2) if v is not None else None}
+            for t, v in zip(times, levels)
+            if t.startswith(date_str)
+        ]
+        dt_obj = datetime.strptime(date_str, "%Y-%m-%d")
+        day_short = "Today" if idx == 0 else dt_obj.strftime("%a")
+        date_short = dt_obj.strftime("%d %b")
+
+        full_day = window_summary(coastal, offshore, weather, date_str, 0, 23, highs, lows)
+        morning = window_summary(coastal, offshore, weather, date_str, 4, 11, highs, lows)
+        evening = window_summary(coastal, offshore, weather, date_str, 14, 20, highs, lows)
+
+        days.append({
+            "date": date_str,
+            "day_short": day_short,
+            "date_short": date_short,
+            "weekday_full": dt_obj.strftime("%A, %d %b"),
+            "is_today": idx == 0,
+            "summary": full_day,
+            "morning": morning,
+            "evening": evening,
+            "tide_curve": day_curve,
+        })
 
     payload = {
         "updated_at_uae": now_uae.strftime("%Y-%m-%d %H:%M GMT+4"),
@@ -176,28 +218,16 @@ def main() -> None:
             "air_temp_c": round(wc["temperature_2m"], 1) if wc.get("temperature_2m") is not None else None,
             "offshore_wave_cm": round(oc["wave_height"] * 100) if oc.get("wave_height") is not None else None,
             "water_temp_c": round(cc["sea_surface_temperature"], 1) if cc.get("sea_surface_temperature") is not None else None,
-            "tides_high": highs_today,
-            "tides_low": lows_today,
+            "tides_high": days[0]["summary"]["tides_high"] if days else [],
+            "tides_low": days[0]["summary"]["tides_low"] if days else [],
         },
-        "today_date": today_str,
-        "tomorrow_date": tomorrow_str,
-        "tomorrow_morning": window_summary(coastal, offshore, weather, tomorrow_str, 4, 11),
-        "tomorrow_evening": window_summary(coastal, offshore, weather, tomorrow_str, 14, 20),
-        "tide_curve_24h": [
-            {"time": t[11:16], "level_m": round(v, 2) if v is not None else None}
-            for t, v in zip(coastal["hourly"]["time"][:24], coastal["hourly"]["sea_level_height_msl"][:24])
-        ],
-        "tide_curve_tomorrow": [
-            {"time": t[11:16], "level_m": round(v, 2) if v is not None else None}
-            for t, v in zip(coastal["hourly"]["time"][24:48], coastal["hourly"]["sea_level_height_msl"][24:48])
-        ],
+        "days": days,
     }
 
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     DATA_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"Updated {DATA_FILE} at {payload['updated_at_uae']}")
+    print(f"Updated {DATA_FILE} with {len(days)} days at {payload['updated_at_uae']}")
 
-    # Also embed the snapshot directly inside index.html between marker comments for instant first paint
     if INDEX_FILE.exists():
         html = INDEX_FILE.read_text(encoding="utf-8")
         start_marker = "<!--SEA_SNAPSHOT_START-->"
@@ -208,7 +238,7 @@ def main() -> None:
             before = html.split(start_marker)[0]
             after = html.split(end_marker)[1]
             INDEX_FILE.write_text(before + replacement + after, encoding="utf-8")
-            print(f"Embedded latest snapshot into {INDEX_FILE}")
+            print(f"Embedded latest 4-day snapshot into {INDEX_FILE}")
 
 
 if __name__ == "__main__":
